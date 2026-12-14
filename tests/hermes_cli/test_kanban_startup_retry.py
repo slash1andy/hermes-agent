@@ -149,6 +149,30 @@ async def test_two_startup_failures_park_once_and_preserve_attempts(board, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_manual_promotion_resets_startup_retry(board, monkeypatch):
+    conn = board.conn
+    tid = kb.create_task(conn, title="promoted retry", assignee="fan")
+    notify.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    _attempt(board, monkeypatch, tid)
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "blocked" and len(_signals(board, tid)) == 1
+    with monkeypatch.context() as patch:
+        await _run_one_notifier_tick(patch, runner)
+    assert len(adapter.sent) == 1
+    assert kb.promote_task(conn, tid, actor="operator", reason="retry") == (True, None)
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "ready" and len(_signals(board, tid)) == 1
+    runner._running = True
+    with monkeypatch.context() as patch:
+        await _run_one_notifier_tick(patch, runner)
+    assert len(adapter.sent) == 1
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "blocked" and len(_signals(board, tid)) == 2
+
+
+@pytest.mark.asyncio
 async def test_ordinary_retry_keeps_its_notification(board, monkeypatch):
     tid = kb.create_task(board.conn, title="ordinary crash", assignee="fan", max_retries=2)
     notify.add_notify_sub(board.conn, task_id=tid, platform="telegram", chat_id="chat-1")
