@@ -194,6 +194,7 @@ async def test_dashboard_move_to_todo_resets_startup_retry(board, monkeypatch, b
     app = FastAPI()
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
     client = TestClient(app)
+    before = kb.list_events(conn, tid)
     if bulk:
         response = client.post("/api/plugins/kanban/tasks/bulk", json={"ids": [tid], "status": "todo"})
         assert response.status_code == 200 and response.json()["results"][0]["ok"]
@@ -201,8 +202,9 @@ async def test_dashboard_move_to_todo_resets_startup_retry(board, monkeypatch, b
         response = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "todo"})
         assert response.status_code == 200, response.text
     assert _status(board, tid) == "todo"
-    status_events = [e for e in kb.list_events(conn, tid) if e.kind == "status"]
-    assert status_events[-1].payload == {"status": "todo", "requested_status": "todo"}
+    events = kb.list_events(conn, tid)
+    assert [e.kind for e in events[len(before):]] == ["status"]
+    assert events[-1].payload == {"status": "todo", "requested_status": "todo", "previous_status": "blocked"}
     runner._running = True
     with monkeypatch.context() as patch:
         await _run_one_notifier_tick(patch, runner)
@@ -227,6 +229,9 @@ def test_dashboard_todo_from_ready_does_not_reset_startup_retry(board, monkeypat
     tid = kb.create_task(board.conn, title="ordinary promotion", assignee="fan")
     _attempt(board, monkeypatch, tid)
     assert _status(board, tid) == "ready"
+    with kb.write_txn(board.conn):
+        board.conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'status', ?, 0)",
+                           (tid, "{invalid legacy payload"))
     app = FastAPI()
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
     response = TestClient(app).patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "todo"})

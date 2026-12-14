@@ -329,8 +329,10 @@ def _same_previous_startup(conn, task_id, run_id, startup):
     return conn.execute(
         "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' "
         "AND id > COALESCE((SELECT MAX(id) FROM task_events "
-        "WHERE task_id=? AND kind IN ('unblocked', 'assigned', 'descendant_invalidated', "
-        "'promoted_manual', 'dashboard_retry_reset')), 0) LIMIT 1",
+        "WHERE task_id=? AND (kind IN ('unblocked', 'assigned', 'descendant_invalidated', "
+        "'promoted_manual', 'dashboard_retry_reset') OR (kind='status' AND CASE WHEN json_valid(payload) "
+        "THEN json_extract(payload, '$.previous_status')='blocked' AND json_extract(payload, '$.status')='todo' "
+        "ELSE 0 END))), 0) LIMIT 1",
         (task_id, prior['id'], task_id),
     ).fetchone() is not None
 

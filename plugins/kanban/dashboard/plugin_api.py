@@ -774,11 +774,12 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 conn, task_id, outcome="reclaimed", status="reclaimed",
                 summary=f"status changed to {effective_status} (dashboard/direct)")
             terminations.append((prev["worker_pid"], prev["claim_lock"], prev["worker_started_at"]))
+        status_payload = {"status": effective_status, "requested_status": new_status}
+        if prev["status"] == "blocked" and effective_status == "todo":
+            status_payload["previous_status"] = "blocked"
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
-        if prev["status"] == "blocked" and effective_status == "todo":
-            kanban_db._append_event(conn, task_id, "dashboard_retry_reset", None)
+            (task_id, run_id, json.dumps(status_payload), int(time.time())))
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.
