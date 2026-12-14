@@ -258,6 +258,8 @@ gateway:
       kept_failing: "lean sé ag teip"
       last_error: " (is déanaí: {value})"
       gave_up: "⛔ Tá {head} blocáilte anois: {count}{last}. Réitigh an chúis, ansin `hermes kanban unblock {task_id}` (nó `hermes kanban reassign {task_id}`). Logaí: `hermes kanban log {task_id}`."
+      startup_park: "⛔ Tá {head} blocáilte anois: {detail}"
+      startup_park_detail: "scoir a oibrí ceangailte faoi dhó as a chéile le linn tosaithe, sula ndearna sé aon obair. Seiceáil `{log}`, réitigh cúis an tosaithe, ansin rith `{unblock}`."
       limit_minutes: "a theorainn {minutes} nóiméad"
       limit_generic: "a theorainn ama"
       timed_out: "⏱ Rith {head} thar {span} agus stopadh é; bainfear triail eile as go huathoibríoch."

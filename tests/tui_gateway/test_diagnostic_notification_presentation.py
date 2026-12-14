@@ -30,7 +30,7 @@ def test_real_tui_emitter_keeps_control_frames_and_restores_callbacks(monkeypatc
 
 @pytest.mark.parametrize("suppress", [False, True])
 def test_tui_kanban_splits_diagnostics_from_results_before_wake(tmp_path, monkeypatch, suppress):
-    from gateway.warning_notifications import DiagnosticText
+    from tui_gateway.server import KanbanNotice
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text(f"display: {{suppress_warning_notifications: {str(not suppress).lower()}}}")
     owner = tmp_path / "owner"
@@ -39,8 +39,9 @@ def test_tui_kanban_splits_diagnostics_from_results_before_wake(tmp_path, monkey
     monkeypatch.setattr(server, "_collect_kanban_notifications", lambda session: [])
     emitted, submitted = [], []
     monkeypatch.setattr(server, "_emit", lambda *args: emitted.append(args))
-    monkeypatch.setattr(server, "_notif_submit", lambda *args, **kwargs: submitted.append((args, kwargs)))
-    session = {"profile_home": str(owner), "history_lock": threading.RLock(), "_kanban_pending": [DiagnosticText("worker crash"), "requested result"]}
+    monkeypatch.setattr(server, "_notif_submit", lambda *args, **kwargs: submitted.append((args, kwargs)) or True)
+    session = {"profile_home": str(owner), "history_lock": threading.RLock(), "_kanban_pending": [
+        KanbanNotice("worker crash", "worker crash", diagnostic=True), KanbanNotice("requested result", "requested result")]}
     server._notif_poll_kanban("session", session)
     if not suppress:
         assert submitted[0][0][3] == "worker crash\nrequested result"

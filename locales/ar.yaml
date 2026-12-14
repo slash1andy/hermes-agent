@@ -258,6 +258,8 @@ gateway:
       kept_failing: "استمرّت في الفشل"
       last_error: " (آخر خطأ: {value})"
       gave_up: "⛔ {head} محظورة الآن: {count}{last}. أصلح السبب، ثم شغّل `hermes kanban unblock {task_id}` (أو `hermes kanban reassign {task_id}`). السجلات: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} محظورة الآن: {detail}"
+      startup_park_detail: "خرج العامل المرتبط بها مرتين متتاليتين أثناء بدء التشغيل قبل أن ينجز أي عمل. افحص `{log}`، وأصلح سبب فشل بدء التشغيل، ثم شغّل `{unblock}`."
       limit_minutes: "حدّها البالغ {minutes} دقيقة"
       limit_generic: "حدّها الزمني"
       timed_out: "⏱ {head} تجاوزت {span} فأُوقفت؛ ستُعاد المحاولة تلقائيًا."

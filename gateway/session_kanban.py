@@ -1,6 +1,7 @@
 """Trusted dispatcher claims enter the ordinary owner's durable admission queue."""
 import asyncio
 import contextlib
+import hashlib
 from contextlib import closing
 from dataclasses import asdict, replace
 import threading
@@ -321,10 +322,14 @@ def record_start_failure(frame, exc):
     if context is None:
         return
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
+    credentials = credential_failure_flags(exc)
+    # Class plus a digest of the message: distinct failures sharing a class differ, and no raw text is stored.
+    kind = None if credentials else (
+        f'{type(exc).__module__}.{type(exc).__qualname__}:{hashlib.sha256(str(exc).encode()).hexdigest()[:16]}')
+    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credentials), '', startup_failure=kind)
 
 
-def _record_worker_result(context, code, last_output):
+def _record_worker_result(context, code, last_output, *, startup_failure=None):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
@@ -333,9 +338,11 @@ def _record_worker_result(context, code, last_output):
         if _bound_worker_matches(conn, context):
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
-            kb._append_event(conn, context['task_id'], 'worker_result',
-                {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+            result = {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
+                      'last_output': last_output}
+            if startup_failure is not None:
+                result['startup_failure'] = startup_failure
+            kb._append_event(conn, context['task_id'], 'worker_result', result, run_id=context['run_id'])
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):

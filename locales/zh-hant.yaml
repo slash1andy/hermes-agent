@@ -258,6 +258,8 @@ gateway:
       kept_failing: "持續失敗"
       last_error: "（最後錯誤：{value}）"
       gave_up: "⛔ {head} 現已被阻擋：{count}{last}。修正原因後執行 `hermes kanban unblock {task_id}`（或 `hermes kanban reassign {task_id}`）。日誌：`hermes kanban log {task_id}`。"
+      startup_park: "⛔ {head} 現已被阻擋：{detail}"
+      startup_park_detail: "其綁定的 worker 連續兩次在啟動階段結束，尚未進行任何工作。請查看 `{log}`，修正啟動原因後執行 `{unblock}`。"
       limit_minutes: "{minutes} 分鐘的限制"
       limit_generic: "時間限制"
       timed_out: "⏱ {head} 超過{span}而被停止；將自動重試。"

@@ -430,6 +430,22 @@ def _notif_abandon_loop_tick(sid: str, session: dict, mgr) -> None:
     _publish_session_control_snapshot(sid, session)  # back to the countdown, not "running now"
 
 
+class KanbanNotice(str):
+    """One TUI kanban notification. Its str value is the local ``display`` line; ``prompt`` is all the agent turn is
+    given and is never derived from ``display``; an ``isolated`` notice (a startup park) takes a turn of its own, so no
+    sibling's summary, title or worker rides in its prompt."""
+
+    display: str
+    prompt: str
+    diagnostic: bool
+    isolated: bool
+
+    def __new__(cls, display: str, prompt: str, diagnostic: bool = False, isolated: bool = False):
+        self = super().__new__(cls, display)
+        self.display, self.prompt, self.diagnostic, self.isolated = display, prompt, diagnostic, isolated
+        return self
+
+
 def _kb_first_line(value: Any, limit: int) -> str:
     lines = str(value).strip().splitlines()
     return f"\n{lines[0][:limit]}" if lines else ""
@@ -439,6 +455,29 @@ def _kb_completed(task, payload: dict, title: str) -> str:
     handoff = (_kb_first_line(payload["summary"], 200) if payload.get("summary")
                else _kb_first_line(task.result, 160) if getattr(task, "result", None) else "")
     return f" done — {title}{handoff}"
+
+
+def _kb_gave_up(task, payload: dict, title: str) -> str:
+    return " gave up after repeated spawn failures" + (f"\n{str(payload.get('error'))[:200]}" if payload.get("error") else "")
+
+
+def _kb_startup_park(task_id: str, payload: dict, board: str) -> KanbanNotice:
+    """The park line in the profile's language from the gateway's own catalog keys, so both surfaces read alike.
+    Only the local display names the failed run's recorded owner (never the card's current assignee; none for an event
+    that predates the record); ``prompt``, the text the agent turn is given, names neither it nor the assignee."""
+    from agent.i18n import t
+    from hermes_cli.kanban_db_notify import startup_park_notice
+    from hermes_constants import PROFILE_ID_RE
+
+    def line(assignee: str, profile: str | None) -> str:
+        head = t("gateway.kanban.ping.head", board_tag=t("gateway.kanban.ping.board_tag", board=board) if board else "",
+                 assignee_tag=t("gateway.kanban.ping.assignee_tag", assignee=assignee) if assignee else "", task_id=task_id)
+        return t("gateway.kanban.ping.startup_park", head=head,
+                 detail=startup_park_notice(task_id, board=board or None, local_profile=profile))
+
+    owner = payload.get("worker_profile")
+    owner = owner if isinstance(owner, str) and PROFILE_ID_RE.match(owner) else None
+    return KanbanNotice(line(owner or "", owner), line("", None), diagnostic=True, isolated=True)
 
 
 def _kb_timed_out(task, payload: dict, title: str) -> str:
@@ -451,25 +490,29 @@ def _kb_timed_out(task, payload: dict, title: str) -> str:
 _KANBAN_EVENT_FORMATTERS = {
     "completed": ("✔", _kb_completed),
     "blocked": ("⏸", lambda t, p, title: " blocked" + (f": {str(p.get('reason'))[:160]}" if p.get("reason") else "")),
-    "gave_up": ("✖", lambda t, p, title: " gave up after repeated spawn failures"
-                + (f"\n{str(p.get('error'))[:200]}" if p.get("error") else "")),
+    "gave_up": ("✖", _kb_gave_up),
     "crashed": ("✖", lambda t, p, title: " worker crashed (pid gone); dispatcher will retry"),
     "timed_out": ("⏱", _kb_timed_out),
     "status": ("🔄", lambda t, p, title: f" → {p.get('status') or ''}"),
 }
 
 
-def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[str]:
+def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[KanbanNotice]:
     """Single-line notification text for one kanban event; wording mirrors gateway/kanban_watchers.py (reads the same
     as on Telegram). None for silent kinds."""
     if (entry := _KANBAN_EVENT_FORMATTERS.get(getattr(ev, "kind", ""))) is None:
         return None
+    from gateway.kanban_watchers_notifier import diagnostic_event, startup_park_event
     glyph, fmt = entry
     task_id = sub.get("task_id", "")
     title = (getattr(task, "title", None) or task_id)[:120]
     who = getattr(task, "assignee", None) or ""
+    payload = getattr(ev, "payload", None) or {}
+    if startup_park_event(ev):
+        return _kb_startup_park(task_id, payload, board_slug)
     prefix = f"{glyph} " + (f"[{board_slug}] " if board_slug else "") + (f"@{who} " if who else "")
-    return f"{prefix}Kanban {task_id}{fmt(task, getattr(ev, 'payload', None) or {}, title)}"
+    text = f"{prefix}Kanban {task_id}{fmt(task, payload, title)}"
+    return KanbanNotice(text, text, diagnostic=diagnostic_event(ev))
 
 
 def _kb_board_key(_kb, board_meta) -> tuple[str, str]:
@@ -549,12 +592,10 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             if not events:
                 continue
             task = _kb.get_task(conn, sub["task_id"])
-            from gateway.kanban_watchers_notifier import diagnostic_event
-            from gateway.warning_notifications import DiagnosticText
             for ev in events:
                 text = _format_kanban_event_text(sub, task, ev, slug)
                 if text:
-                    texts.append(DiagnosticText(text) if diagnostic_event(ev) else text)
+                    texts.append(text)
             # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a
             # later reopen notify the same session. The claimed cursor prevents replay.
             if task and getattr(task, "status", "") == "archived":
@@ -610,23 +651,33 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
         texts = []
     for text in texts:
         from gateway.warning_notifications import DiagnosticText, render_notification
-        render_notification(lambda: _emit("status.update", sid, {"kind": "process", "text": text}),
-                            platform="tui", diagnostic=isinstance(text, DiagnosticText))
+        shown = DiagnosticText(text.display) if text.diagnostic else text.display
+        render_notification(lambda: _emit("status.update", sid, {"kind": "process", "text": shown}),
+                            platform="tui", diagnostic=text.diagnostic)
     if texts:
         session.setdefault("_kanban_pending", []).extend(texts)
     if not session.get("_kanban_pending") or not _notif_claim_turn(session):
         return
     with session["history_lock"]:
         pending = session.get("_kanban_pending") or []
-        from gateway.warning_notifications import DiagnosticText, warning_notifications_enabled
+        from gateway.warning_notifications import warning_notifications_enabled
         split = not warning_notifications_enabled("tui")
-        diagnostic = split and isinstance(pending[0], DiagnosticText)
-        batch = [text for text in pending if not split or isinstance(text, DiagnosticText) == diagnostic]
-        session["_kanban_pending"] = [text for text in pending if split and isinstance(text, DiagnosticText) != diagnostic]
+        def lane(text):  # one turn per lane; a park is a lane of its own, never shared with an adjacent park
+            return split and text.diagnostic, id(text) if text.isolated else None
+        diagnostic = lane(pending[0])[0]
+        # Only the contiguous compatible prefix: a skipped sibling would be admitted after its later neighbours.
+        batch = pending[:next((i for i, text in enumerate(pending) if lane(text) != lane(pending[0])), len(pending))]
+    # Their cursor is already claimed, so the batch leaves the buffer only once admission accepts it: a refused
+    # (or raised) submit keeps every notice, in order, for the next poll.
+    admitted = False
     with contextlib.suppress(Exception):
-        _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
-                      "kanban notification dispatch failed",
-                      **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
+        admitted = _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session,
+                                 "\n".join(text.prompt for text in batch), "kanban notification dispatch failed",
+                                 **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
+    if admitted:
+        with session["history_lock"]:
+            session["_kanban_pending"] = [text for text in session.get("_kanban_pending") or []
+                                          if not any(text is sent for sent in batch)]
 
 
 def _notif_defer_event(evt, claim, put=None):

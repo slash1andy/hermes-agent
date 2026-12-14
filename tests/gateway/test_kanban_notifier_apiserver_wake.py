@@ -219,3 +219,143 @@ def test_apiserver_wake_failure_rewinds_then_retries_destination(
     assert "worker-session" not in attempted_sessions
     assert _unseen_terminal_events(tid, "api_server", "origin-session") == []
 
+
+def test_apiserver_ordinary_sibling_failure_rewinds_without_replaying_the_accepted_park(tmp_path, monkeypatch):
+    """Production ``deliver_wake`` -> in-process leaf transport (no server, no send): the park wake is accepted, its
+    sibling result wake raises the ordinary ``RuntimeError``; one bounded failure rewinds, and the retry wakes only
+    the sibling."""
+    from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "apiserver-park.db"))
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="park then result", assignee="worker", session_id="worker-session")
+        kbn.add_notify_sub(conn, task_id=tid, platform="api_server", chat_id="origin-session", delivery_mode="wake")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "gave_up", {"startup_failure": "k", "failures": 2})
+        kb.complete_task(conn, tid, summary="later result")
+    finally:
+        conn.close()
+    wakes, failed = [], []
+
+    async def leaf(adapter, *, text, session_id, notification_category="result", profile=None):
+        park = "twice in a row" in text
+        wakes.append((session_id, notification_category, park))
+        if not park and not failed:
+            failed.append(text)
+            raise RuntimeError("simulated sibling transport failure")
+
+    import gateway.wake as wake_mod
+
+    monkeypatch.setattr(wake_mod, "_self_post_chat_completion", leaf)
+    adapter = ApiServerLikeAdapter()
+    runner = _make_runner({Platform.API_SERVER: adapter})
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert wakes == [("origin-session", "diagnostic", True), ("origin-session", "result", False)]  # park, then sibling
+    assert list(runner._kanban_sub_fail_counts.values()) == [1] and 1 < MAX_SEND_FAILURES  # one bounded failure
+    assert len(runner._kanban_wake_accepted) == 1  # only the park is remembered as accepted
+    assert [ev.kind for ev in _unseen_terminal_events(tid, "api_server", "origin-session")] == ["gave_up", "completed"]
+
+    runner._running = True
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert wakes[2:] == [("origin-session", "result", False)]  # the park is never replayed
+    assert sum(park for _, _, park in wakes) == 1 and len(failed) == 1
+    assert runner._kanban_sub_fail_counts == {} and not runner._kanban_wake_accepted
+    assert _unseen_terminal_events(tid, "api_server", "origin-session") == []
+    assert adapter.handle_message_calls == [] and adapter.send_calls == 0
+
+
+def test_apiserver_each_startup_park_wakes_alone_and_only_the_refused_one_retries(tmp_path, monkeypatch):
+    """A card parks, is recovered and parks again before the notifier polls: two park events, one subscription. Through
+    production ``deliver_wake`` -> in-process leaf (no server, no send) each park gets its own actionable wake and only
+    its own event is remembered as accepted; when the second is refused, the retry wakes just that one."""
+    from gateway.wake import WakeNotAccepted
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "apiserver-two-parks.db"))
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="parks twice", assignee="worker", session_id="worker-session")
+        kbn.add_notify_sub(conn, task_id=tid, platform="api_server", chat_id="origin-session", delivery_mode="wake")
+        for _ in range(2):
+            with kb.write_txn(conn):
+                kb._append_event(conn, tid, "gave_up", {"startup_failure": "k", "failures": 2})
+    finally:
+        conn.close()
+    wakes = []
+
+    async def leaf(adapter, *, text, session_id, notification_category="result", profile=None):
+        wakes.append((session_id, notification_category, text))
+        if len(wakes) == 2:
+            raise WakeNotAccepted()  # the second park is refused admission once
+
+    import gateway.wake as wake_mod
+
+    monkeypatch.setattr(wake_mod, "_self_post_chat_completion", leaf)
+    runner = _make_runner({Platform.API_SERVER: ApiServerLikeAdapter()})
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert [w[:2] for w in wakes] == [("origin-session", "diagnostic")] * 2  # one dedicated wake per park, in order
+    assert all("twice in a row" in w[2] and tid in w[2] for w in wakes)
+    first, _second = (ev.id for ev in _unseen_terminal_events(tid, "api_server", "origin-session"))  # rewound: both unseen
+    assert {key[-1] for key in runner._kanban_wake_accepted} == {first}  # only the first park's own event
+    assert runner._kanban_sub_fail_counts == {}  # a refused admission is not a failed destination
+
+    runner._running = True
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert len(wakes) == 3  # the retry wakes only the refused park; the accepted one is never replayed
+    assert not runner._kanban_wake_accepted
+    assert _unseen_terminal_events(tid, "api_server", "origin-session") == []
+
+
+
+def test_apiserver_wake_failures_are_counted_per_board(tmp_path, monkeypatch):
+    """The same subscription identity on two boards keeps two failure budgets: sub-limit failures never combine, one
+    board's success never clears the other's count, and the limit drops only the board that reached it. Production
+    ``deliver_wake`` -> in-process leaf transport (no server, no send)."""
+    from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES
+
+    monkeypatch.setattr(kb, "_new_task_id", lambda: "t_sameid01")  # matching subscription identity on both boards
+    for slug in ("alpha", "beta"):
+        kb.create_board(slug)
+        conn = kbc.connect(board=slug)
+        try:
+            tid = kb.create_task(conn, title=f"{slug} task", assignee="worker", session_id="worker-session")
+            kbn.add_notify_sub(conn, task_id=tid, platform="api_server", chat_id="origin-session", delivery_mode="wake")
+            kb.complete_task(conn, tid, summary="done")
+        finally:
+            conn.close()
+
+    failing = {"alpha", "beta"}
+
+    async def leaf(adapter, *, text, session_id, notification_category="result", profile=None):
+        if any(f"{slug} task" in text for slug in failing):
+            raise RuntimeError("simulated transport failure")
+
+    import gateway.wake as wake_mod
+
+    monkeypatch.setattr(wake_mod, "_self_post_chat_completion", leaf)
+    runner = _make_runner({Platform.API_SERVER: ApiServerLikeAdapter()})
+
+    def subscribed(slug):
+        conn = kbc.connect(board=slug)
+        try:
+            return len(kbn.list_notify_subs(conn, tid))
+        finally:
+            conn.close()
+
+    def tick():
+        runner._running = True
+        asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    for _ in range(MAX_SEND_FAILURES - 1):  # together 2 * (limit - 1) failures: a shared budget would drop both
+        tick()
+    assert sorted(runner._kanban_sub_fail_counts.values()) == [MAX_SEND_FAILURES - 1] * 2
+    assert subscribed("alpha") == subscribed("beta") == 1
+
+    failing.discard("alpha")  # alpha now succeeds and must not clear beta's count; beta's own limit drops only beta
+    tick()
+    assert subscribed("alpha") == 1 and subscribed("beta") == 0
+    assert runner._kanban_sub_fail_counts == {}

@@ -258,6 +258,8 @@ gateway:
       kept_failing: "계속 실패했어요"
       last_error: " (마지막: {value})"
       gave_up: "⛔ {head}이(가) 차단됐어요: {count}{last}. 원인을 해결한 뒤 `hermes kanban unblock {task_id}`(또는 `hermes kanban reassign {task_id}`)를 실행하세요. 로그: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head}이(가) 차단됐어요: {detail}"
+      startup_park_detail: "연결된 워커가 작업을 시작하기 전 시작 단계에서 두 번 연속 종료됐어요. `{log}`를 확인하고 시작 원인을 해결한 뒤 `{unblock}`을(를) 실행하세요."
       limit_minutes: "{minutes}분 제한"
       limit_generic: "시간 제한"
       timed_out: "⏱ {head}이(가) {span}을(를) 넘겨 중지됐어요. 자동으로 다시 시도할게요."

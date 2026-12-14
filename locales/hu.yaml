@@ -261,6 +261,8 @@ gateway:
       kept_failing: "folyamatosan elbukott"
       last_error: " (utolsó: {value})"
       gave_up: "⛔ {head} mostantól blokkolva: {count}{last}. Hárítsd el az okot, majd `hermes kanban unblock {task_id}` (vagy `hermes kanban reassign {task_id}`). Naplók: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} mostantól blokkolva: {detail}"
+      startup_park_detail: "a hozzárendelt worker kétszer egymás után kilépett indulás közben, mielőtt bármilyen munkát végzett volna. Nézd meg a(z) `{log}` fájlt, hárítsd el az indulási hibát, majd futtasd: `{unblock}`."
       limit_minutes: "a {minutes} perces limitjét"
       limit_generic: "az időlimitjét"
       timed_out: "⏱ {head} túllépte {span}, ezért leállítottuk; automatikusan újrapróbáljuk."

@@ -258,6 +258,8 @@ gateway:
       kept_failing: "siguió fallando"
       last_error: " (último: {value})"
       gave_up: "⛔ {head} ahora está bloqueada: {count}{last}. Corrige la causa y luego ejecuta `hermes kanban unblock {task_id}` (o `hermes kanban reassign {task_id}`). Registros: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} ahora está bloqueada: {detail}"
+      startup_park_detail: "su worker asignado terminó durante el arranque dos veces seguidas, antes de hacer ningún trabajo. Revisa `{log}`, corrige la causa del arranque y luego ejecuta `{unblock}`."
       limit_minutes: "su límite de {minutes} minutos"
       limit_generic: "su límite de tiempo"
       timed_out: "⏱ {head} superó {span} y se detuvo; se reintentará automáticamente."

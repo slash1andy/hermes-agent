@@ -258,6 +258,8 @@ gateway:
       kept_failing: "wiederholt fehlgeschlagen"
       last_error: " (zuletzt: {value})"
       gave_up: "⛔ {head} ist jetzt blockiert: {count}{last}. Beheben Sie die Ursache, dann `hermes kanban unblock {task_id}` (oder `hermes kanban reassign {task_id}`). Logs: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} ist jetzt blockiert: {detail}"
+      startup_park_detail: "der zugeordnete Worker wurde zweimal hintereinander beim Start beendet, bevor er Arbeit geleistet hat. Prüfen Sie `{log}`, beheben Sie die Startursache und führen Sie dann `{unblock}` aus."
       limit_minutes: "das Limit von {minutes} Minuten"
       limit_generic: "das Zeitlimit"
       timed_out: "⏱ {head} hat {span} überschritten und wurde gestoppt; es wird automatisch erneut versucht."

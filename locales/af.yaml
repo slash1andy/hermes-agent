@@ -258,6 +258,8 @@ gateway:
       kept_failing: "dit het aanhou misluk"
       last_error: " (laaste: {value})"
       gave_up: "⛔ {head} is nou geblokkeer: {count}{last}. Herstel die oorsaak, dan `hermes kanban unblock {task_id}` (of `hermes kanban reassign {task_id}`). Logs: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} is nou geblokkeer: {detail}"
+      startup_park_detail: "die gebonde werker het twee keer agtereenvolgens tydens opstart uitgegaan voordat enige werk gedoen is. Kyk in `{log}`, herstel die opstartoorsaak en voer dan `{unblock}` uit."
       limit_minutes: "sy limiet van {minutes} minute"
       limit_generic: "sy tydslimiet"
       timed_out: "⏱ {head} het {span} oorskry en is gestop; dit sal outomaties herprobeer word."
