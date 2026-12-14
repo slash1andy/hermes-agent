@@ -173,6 +173,71 @@ async def test_manual_promotion_resets_startup_retry(board, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True], ids=["single", "bulk"])
+async def test_dashboard_move_to_todo_resets_startup_retry(board, monkeypatch, bulk):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tests.plugins.test_kanban_dashboard_plugin import _load_plugin_router
+
+    conn = board.conn
+    tid = kb.create_task(conn, title="dashboard retry", assignee="fan")
+    notify.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    _attempt(board, monkeypatch, tid)
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "blocked" and len(_signals(board, tid)) == 1
+    with monkeypatch.context() as patch:
+        await _run_one_notifier_tick(patch, runner)
+    assert len(adapter.sent) == 1
+
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    client = TestClient(app)
+    if bulk:
+        response = client.post("/api/plugins/kanban/tasks/bulk", json={"ids": [tid], "status": "todo"})
+        assert response.status_code == 200 and response.json()["results"][0]["ok"]
+    else:
+        response = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "todo"})
+        assert response.status_code == 200, response.text
+    assert _status(board, tid) == "todo"
+    status_events = [e for e in kb.list_events(conn, tid) if e.kind == "status"]
+    assert status_events[-1].payload == {"status": "todo", "requested_status": "todo"}
+    runner._running = True
+    with monkeypatch.context() as patch:
+        await _run_one_notifier_tick(patch, runner)
+    assert len(adapter.sent) == 2 and "todo" in adapter.sent[-1]["text"]
+    board.tick()
+    assert _status(board, tid) == "ready"
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "ready" and len(_signals(board, tid)) == 1
+    runner._running = True
+    with monkeypatch.context() as patch:
+        await _run_one_notifier_tick(patch, runner)
+    assert len(adapter.sent) == 2
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "blocked" and len(_signals(board, tid)) == 2
+
+
+def test_dashboard_todo_from_ready_does_not_reset_startup_retry(board, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tests.plugins.test_kanban_dashboard_plugin import _load_plugin_router
+
+    tid = kb.create_task(board.conn, title="ordinary promotion", assignee="fan")
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "ready"
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    response = TestClient(app).patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "todo"})
+    assert response.status_code == 200, response.text
+    board.tick()
+    assert _status(board, tid) == "ready"
+    _attempt(board, monkeypatch, tid)
+    assert _status(board, tid) == "blocked" and len(_signals(board, tid)) == 1
+
+
+@pytest.mark.asyncio
 async def test_ordinary_retry_keeps_its_notification(board, monkeypatch):
     tid = kb.create_task(board.conn, title="ordinary crash", assignee="fan", max_retries=2)
     notify.add_notify_sub(board.conn, task_id=tid, platform="telegram", chat_id="chat-1")
