@@ -308,9 +308,12 @@ function Card({
             <span aria-hidden className={cn('kanban-arc', arc === 'stale' && 'kanban-arc--stale')} />
           )}
           <KanbanCardBadges card={task} tenants={tenants} />
-          <span className="line-clamp-2 text-[0.8125rem] font-medium leading-snug text-foreground">
+          <button
+            className="line-clamp-2 rounded text-left text-[0.8125rem] font-medium leading-snug text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dt-composer-ring)"
+            type="button"
+          >
             {task.title || task.id}
-          </span>
+          </button>
           {summary && (
             <span className="line-clamp-2 text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{summary}</span>
           )}
