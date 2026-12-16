@@ -57,6 +57,13 @@ def diagnostic_event(ev) -> bool:
     if ev.kind in {"blocked", "block_loop_detected"}:
         return (ev.payload or {}).get("kind") != "needs_input"
     return ev.kind == "status" and (ev.payload or {}).get("status") in {"blocked", "triage"}
+
+
+def startup_park_event(ev) -> bool:
+    """A managed worker's second startup failure: its notice and wake are private and travel alone."""
+    return ev.kind == "gave_up" and bool((ev.payload or {}).get("startup_failure"))
+
+
 # Consecutive send failures (adapter raised OR reported SendResult(success=False))
 # before a sub is dropped as a dead chat. 12 ≈ 60s at the 5s cadence: a transient
 # API outage must not permanently unsubscribe a live review-gate channel.
@@ -306,7 +313,16 @@ class _Collector:
         if count == 0:
             logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
                          slug, sorted(self.notifier_profiles))
+            self._prune_markers(slug)
         return count != 0
+
+    def _prune_markers(self, slug: str, live: frozenset = frozenset()) -> None:
+        """Forget process-local wake/ping markers of subscriptions a successful read no longer finds on ``slug``
+        (unsubscribed by GC, the CLI or a drop). Callers pass only a read that succeeded; a failed one keeps them."""
+        for name in ("_kanban_wake_accepted", "_kanban_ping_delivered"):
+            markers = vars(self.runner).get(name)
+            if markers:
+                markers.difference_update([key for key in tuple(markers) if key[0] == slug and key[1:5] not in live])
 
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
         """Best-effort stale-sub sweep: a failed sweep never blocks delivery; the next hourly gate retries."""
@@ -357,6 +373,8 @@ class _Collector:
             # process, and init_db() would re-run it on a second connection racing
             # the first.
             subs = _kbn().list_notify_subs(conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+            self._prune_markers(slug, frozenset(
+                (s["task_id"], s["platform"], s["chat_id"], s.get("thread_id") or "") for s in subs))
             if not subs:
                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
             for sub in subs:
@@ -471,6 +489,14 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
 def _fmt_gave_up(ev, n) -> tuple:
     # The dispatcher auto-blocked the task after ``failures`` consecutive non-success attempts
     # (spawn failure, crash, or timeout alike): it is now Blocked and waiting for a human.
+    if startup_park_event(ev):
+        n.startup_park = True
+        # No assignee tag: the card's assignee can be the failed run's private worker profile.
+        head = t("gateway.kanban.ping.head", board_tag=n.board_tag, assignee_tag="", task_id=n.task_id)
+        msg = t("gateway.kanban.ping.startup_park", head=head, detail=_kbn().startup_park_notice(n.task_id, board=n.board_slug))
+        if n._wake_key(ev) not in n.ping_delivered:  # the wake turn is then the only place the recovery text reaches
+            n.wake_notice = msg
+        return msg, None, None
     failures = _payload(ev, "failures")
     count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
              else t("gateway.kanban.ping.kept_failing"))
@@ -533,12 +559,18 @@ class _KanbanNotification:
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
+        self.fail_key = (self.board_slug or "", *self.sub_key)  # the same sub identity on two boards counts apart
         mode = sub.get("delivery_mode") or "notify"
         self.wake_agent = mode in ("notify+wake", "wake")
         self.send_passive = mode != "wake"
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
-        self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
+        self.wake_handoff = self.wake_review_detail = self.wake_notice = self.session_key = self.synth = ""
+        self.startup_park = False  # the batch holds a startup park: its wake names no title or assignee
+        # shortcut: both sets are process-local, so a gateway restart between two wakes may repeat the accepted one
+        # or the park text; upgrade needs a durable per-event ack column.
+        self.wake_accepted: set = vars(runner).setdefault("_kanban_wake_accepted", set())
+        self.ping_delivered: set = vars(runner).setdefault("_kanban_ping_delivered", set())  # keys of pings actually sent
         self.plat: Any = None
         self.adapter: Any = None
         self.is_push_adapter = True
@@ -552,18 +584,28 @@ class _KanbanNotification:
         )
 
     async def advance(self) -> None:
+        self._forget_wakes()
         await _to_thread_process_service(self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug)
 
     async def unsub(self) -> None:
+        self._forget_wakes()
         await _to_thread_process_service(self.runner._kanban_unsub, self.sub, self.board_slug)
 
+    def _wake_key(self, ev: Any) -> tuple:
+        return (self.board_slug or "", *self.sub_key, ev.id)  # event ids are per-board
+
+    def _forget_wakes(self) -> None:
+        keys = [self._wake_key(ev) for ev in self.d["events"]]
+        self.wake_accepted.difference_update(keys)
+        self.ping_delivered.difference_update(keys)
+
     def clear_failures(self) -> None:
-        self.sub_fail_counts.pop(self.sub_key, None)
+        self.sub_fail_counts.pop(self.fail_key, None)
 
     async def delivery_failed(self, fmt: str, prefix: tuple, drop_fmt: str, exc: Exception, exc_info: bool) -> None:
         """Bump the failure counter; drop the sub past the limit, else rewind the claim so the next tick retries."""
-        fails = self.sub_fail_counts.get(self.sub_key, 0) + 1
-        self.sub_fail_counts[self.sub_key] = fails
+        fails = self.sub_fail_counts.get(self.fail_key, 0) + 1
+        self.sub_fail_counts[self.fail_key] = fails
         logger.warning(fmt, *prefix, fails, MAX_SEND_FAILURES, exc, exc_info=exc_info)
         if fails >= MAX_SEND_FAILURES:
             logger.warning(drop_fmt, self.task_id, self.platform_str, fails)
@@ -609,8 +651,10 @@ class _KanbanNotification:
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
-            task_id=sub["task_id"], status=_status, title=self.title,
-            assignee=task.assignee if task else "", board=self.board_slug,
+            task_id=sub["task_id"], status=_status, board=self.board_slug,
+            # A startup park names neither: the title is free text and the assignee may be the failed run's private worker.
+            title=sub["task_id"] if self.startup_park else self.title,
+            assignee="" if self.startup_park or not task else task.assignee,
         )
         # Label as an automatic notification and carry the handoff so the
         # creator inspects the board instead of re-decomposing.
@@ -618,6 +662,8 @@ class _KanbanNotification:
             synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        if self.wake_notice:
+            synth += "\n" + self.wake_notice
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
 
     def _log_woke(self) -> None:
@@ -751,6 +797,7 @@ class _KanbanNotification:
             try:
                 if await self._send_event(ev, msg) is False:
                     continue
+                self.ping_delivered.add(self._wake_key(ev))
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
                     event_id=ev.id,
@@ -812,17 +859,22 @@ class _KanbanNotification:
                 [ev for ev in original_events if diagnostic_event(ev)],
                 [ev for ev in original_events if not diagnostic_event(ev)],
             ])
+            # Each park wake travels alone: neither a sibling's nor another park's summary, title or worker rides in it.
+            wake_groups = [part for group in wake_groups for part in (
+                *([ev] for ev in group if startup_park_event(ev)), [ev for ev in group if not startup_park_event(ev)])]
             wake_payloads = []
             for events in wake_groups:
+                events = [ev for ev in events if self._wake_key(ev) not in self.wake_accepted]  # accepted before a partial retry
                 if not events:
                     continue
                 self.d = {**self.d, "events": events}
-                self.wake_handoff = self.wake_review_detail = ""
+                self.wake_handoff = self.wake_review_detail = self.wake_notice = ""
+                self.startup_park = False
                 for ev in events:
                     self.format_event(ev)
                 self.build_wake_text()
                 if self.wake_kinds:
-                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
+                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds, [self._wake_key(ev) for ev in events]))
             self.d = {**self.d, "events": original_events}
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
@@ -830,8 +882,9 @@ class _KanbanNotification:
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
             try:
-                for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
+                for self.synth, self.wake_diagnostic, self.wake_kinds, accepted in wake_payloads:
                     await self.wake()
+                    self.wake_accepted.update(accepted)
                 self.clear_failures()
             except WakeNotAccepted:
                 # Startup / full queue is not a dead destination. Keep the durable

@@ -14,6 +14,8 @@ unsubscribe) and ``_format_kanban_event_text``.
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
@@ -348,3 +350,125 @@ class TestNotificationPollerLoopKanbanWiring:
         assert any(tid in text for text in submits), submits
         assert session["_kanban_pending"] == []
         assert session["running"] is True
+
+
+@pytest.mark.parametrize("refused_notice", ["park", "result"])
+def test_refused_notice_stays_pending_until_admitted_without_replaying_the_accepted_one(monkeypatch, refused_notice):
+    """Admission, not the attempt, dequeues a claimed notice: a refused park or completion keeps its place (and its
+    sibling), is retried on a later poll, and the accepted one is neither re-emitted, re-run nor lost."""
+    import threading
+    from tui_gateway import server
+
+    tid = _create_subscribed_task()
+    conn = kbc.connect()
+    try:
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "gave_up", {"startup_failure": "k", "failures": 2})
+    finally:
+        conn.close()
+    _complete(tid, "SENTINEL-RESULT")
+    cursor_before = _sub_rows(tid)[0]["last_event_id"]
+
+    emitted, attempted, admitted, refused = [], [], [], []
+    monkeypatch.setattr(server, "_emit", lambda event, sid, payload=None: emitted.append((event, payload)))
+
+    def submit(rid, sid, sess, text, **kwargs):
+        attempted.append(text)
+        if ("twice in a row" in text) == (refused_notice == "park") and not refused:
+            refused.append(text)
+            return False  # refusing admission releases ``running`` (``_notif_submit`` releases its own claim)
+        admitted.append(text)
+        return True
+
+    monkeypatch.setattr(server, "_run_prompt_submit", submit)
+    session = {"session_key": SESSION_KEY, "history_lock": threading.Lock(), "running": False}
+    pending_after = []
+    for _ in range(4):  # park + result in some order of refusal, then nothing left
+        session["running"] = False  # the previous admitted turn has ended
+        server._notif_poll_kanban_scoped("sid", session)
+        pending_after.append(["twice in a row" in text for text in session.get("_kanban_pending") or []])
+
+    assert _sub_rows(tid)[0]["last_event_id"] > cursor_before  # claimed once; a later poll never re-reads it
+    assert len(refused) == 1 and len(attempted) == 3 and len(admitted) == 2  # attempted != admitted
+    assert ["twice in a row" in text for text in admitted] == [True, False]  # park alone first, then the result
+    assert "SENTINEL-RESULT" in admitted[1] and "SENTINEL-RESULT" not in admitted[0]
+    shown = [p["text"] for e, p in emitted if e == "status.update" and p]
+    assert sum("twice in a row" in text for text in shown) == 1 and sum("SENTINEL-RESULT" in t for t in shown) == 1
+    # The refused notice was kept (with its sibling, park first) right after its refusal, and nothing is left at the end.
+    assert pending_after[0 if refused_notice == "park" else 1] == ([True, False] if refused_notice == "park" else [False])
+    assert pending_after[-1] == [] and not session["_kanban_pending"]
+
+
+def test_refused_completion_keeps_its_place_before_a_later_park_and_completion(monkeypatch):
+    """Completion A is refused; a park and completion B arrive on a later poll. The admissions across polls are A, the
+    park alone, then B: a later compatible sibling never jumps the park, and none is replayed, re-emitted or lost."""
+    import threading
+    from tui_gateway import server
+    from tui_gateway.session_notifications import KanbanNotice
+
+    arrivals = [
+        [KanbanNotice("A shown", "A prompt")],
+        [KanbanNotice("park shown", "park prompt", diagnostic=True, isolated=True), KanbanNotice("B shown", "B prompt")],
+    ]
+    monkeypatch.setattr(server, "_collect_kanban_notifications", lambda session: arrivals.pop(0) if arrivals else [])
+    emitted, admitted, refused = [], [], []
+    monkeypatch.setattr(server, "_emit", lambda event, sid, payload=None: emitted.append((event, payload)))
+
+    def submit(rid, sid, sess, text, **kwargs):
+        if text == "A prompt" and not refused:
+            refused.append(text)
+            return False  # refusing admission releases ``running``
+        admitted.append(text)
+        return True
+
+    monkeypatch.setattr(server, "_run_prompt_submit", submit)
+    session = {"session_key": SESSION_KEY, "history_lock": threading.Lock(), "running": False}
+    for _ in range(5):
+        session["running"] = False  # the previous admitted turn has ended
+        server._notif_poll_kanban_scoped("sid", session)
+
+    assert admitted == ["A prompt", "park prompt", "B prompt"] and refused == ["A prompt"]
+    shown = [p["text"] for e, p in emitted if e == "status.update" and p]
+    assert sorted(str(text) for text in shown) == ["A shown", "B shown", "park shown"]  # each emitted exactly once
+    assert not session["_kanban_pending"]
+
+
+@pytest.mark.parametrize("warnings_enabled", [True, False])
+def test_each_startup_park_takes_its_own_turn_even_next_to_another_park(monkeypatch, warnings_enabled):
+    """A card that parks, is recovered and parks again leaves two adjacent parks: each is admitted alone (its prompt
+    never rides with the other's), ordinary neighbours still batch, and a refused park keeps its place without
+    replaying the park admitted before it."""
+    import threading
+    from tui_gateway import server
+    from tui_gateway.session_notifications import KanbanNotice
+
+    def park(n):
+        return KanbanNotice(f"park {n} shown", f"park {n} prompt", diagnostic=True, isolated=True)
+
+    def ordinary(name):
+        return KanbanNotice(f"{name} shown", f"{name} prompt")
+
+    arrivals = [[ordinary("A1"), ordinary("A2"), park(1), park(2), ordinary("B1"), ordinary("B2")]]
+    monkeypatch.setattr(server, "_collect_kanban_notifications", lambda session: arrivals.pop(0) if arrivals else [])
+    monkeypatch.setattr("gateway.warning_notifications.warning_notifications_enabled", lambda *a, **k: warnings_enabled)
+    emitted, admitted, refused = [], [], []
+    monkeypatch.setattr(server, "_emit", lambda event, sid, payload=None: emitted.append((event, payload)))
+
+    def submit(rid, sid, sess, text, **kwargs):
+        if text == "park 2 prompt" and not refused:
+            refused.append(text)
+            return False  # refusing admission releases ``running``
+        admitted.append(text)
+        return True
+
+    monkeypatch.setattr(server, "_run_prompt_submit", submit)
+    session = {"session_key": SESSION_KEY, "history_lock": threading.Lock(), "running": False}
+    for _ in range(6):
+        session["running"] = False  # the previous admitted turn has ended
+        server._notif_poll_kanban_scoped("sid", session)
+
+    assert admitted == ["A1 prompt\nA2 prompt", "park 1 prompt", "park 2 prompt", "B1 prompt\nB2 prompt"]
+    assert refused == ["park 2 prompt"]
+    shown = [str(p["text"]) for e, p in emitted if e == "status.update" and p]
+    assert len(shown) == len(set(shown)) == (6 if warnings_enabled else 4)  # never re-emitted; muted parks stay muted
+    assert not session["_kanban_pending"]

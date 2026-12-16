@@ -258,6 +258,8 @@ gateway:
       kept_failing: "失敗が続きました"
       last_error: " (直近: {value})"
       gave_up: "⛔ {head} はブロックされました: {count}{last}。原因を修正した後、`hermes kanban unblock {task_id}` (または `hermes kanban reassign {task_id}`) を実行してください。ログ: `hermes kanban log {task_id}`。"
+      startup_park: "⛔ {head} はブロックされました: {detail}"
+      startup_park_detail: "紐付けられたワーカーが、作業を始める前の起動中に2回連続で終了しました。`{log}` を確認し、起動時の原因を修正してから `{unblock}` を実行してください。"
       limit_minutes: "{minutes} 分の制限時間"
       limit_generic: "制限時間"
       timed_out: "⏱ {head} は{span}を超過したため停止しました。自動的に再試行されます。"

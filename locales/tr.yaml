@@ -258,6 +258,8 @@ gateway:
       kept_failing: "başarısız olmaya devam etti"
       last_error: " (son: {value})"
       gave_up: "⛔ {head} artık engellendi: {count}{last}. Nedeni giderin, ardından `hermes kanban unblock {task_id}` (veya `hermes kanban reassign {task_id}`) çalıştırın. Günlükler: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} artık engellendi: {detail}"
+      startup_park_detail: "bağlı çalışanı üst üste iki kez, herhangi bir iş yapmadan başlatma sırasında çıktı. `{log}` dosyasını kontrol edin, başlatma nedenini giderin, ardından `{unblock}` komutunu çalıştırın."
       limit_minutes: "{minutes} dakikalık sınırını"
       limit_generic: "zaman sınırını"
       timed_out: "⏱ {head} {span} aştı ve durduruldu; otomatik olarak yeniden denenecek."

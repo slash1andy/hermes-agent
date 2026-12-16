@@ -258,6 +258,8 @@ gateway:
       kept_failing: "продолжала проваливаться"
       last_error: " (последняя: {value})"
       gave_up: "⛔ {head} теперь заблокировано: {count}{last}. Устраните причину, затем `hermes kanban unblock {task_id}` (или `hermes kanban reassign {task_id}`). Журналы: `hermes kanban log {task_id}`."
+      startup_park: "⛔ {head} теперь заблокировано: {detail}"
+      startup_park_detail: "привязанный воркер дважды подряд завершился при запуске, не начав работу. Проверьте `{log}`, устраните причину сбоя запуска, затем выполните `{unblock}`."
       limit_minutes: "лимит в {minutes} мин"
       limit_generic: "лимит времени"
       timed_out: "⏱ {head} превысило {span} и было остановлено; повтор будет выполнен автоматически."

@@ -142,12 +142,20 @@ export async function startInstallSession(): Promise<InstallSession> {
 // ─── The installed app ─────────────────────────────────────────────────
 
 export function releaseDir(facts: InstallFacts): string {
-  return path.join(facts.checkout, 'apps', 'desktop', 'release', 'linux-unpacked')
+  const root = path.join(facts.checkout, 'apps', 'desktop', 'release')
+  const unpacked = path.join(root, 'linux-unpacked')
+  const arm64 = path.join(root, 'linux-arm64-unpacked')
+  return process.arch === 'arm64' && fs.existsSync(arm64) ? arm64 : unpacked
 }
 
 /** The packaged executable `hermes desktop` built into the install (electron-builder names it after productName). */
 export function packagedExe(facts: InstallFacts): string {
   const dir = releaseDir(facts)
+  if (!fs.existsSync(dir)) {
+    const root = path.dirname(dir)
+    const entries = fs.existsSync(root) ? fs.readdirSync(root).join(', ') : 'release directory absent'
+    throw new Error(`no packaged Desktop directory ${dir}; release entries: ${entries}`)
+  }
   const name = fs.readdirSync(dir).find(entry => /^hermes$/i.test(entry))
 
   if (!name) {
@@ -226,12 +234,16 @@ export interface LaunchedApp {
   logTail: () => string
 }
 
-export async function launchInstalledApp(facts: InstallFacts, env: Record<string, string>): Promise<LaunchedApp> {
+export async function launchInstalledApp(
+  facts: InstallFacts,
+  env: Record<string, string>,
+  { requireSandbox = false } = {}
+): Promise<LaunchedApp> {
   const logs: string[] = []
 
   const app = await _electron.launch({
     executablePath: packagedExe(facts),
-    args: ['--disable-gpu', '--no-sandbox'],
+    args: requireSandbox ? ['--disable-gpu'] : ['--disable-gpu', '--no-sandbox'],
     env,
     cwd: facts.home
   })

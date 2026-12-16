@@ -343,6 +343,24 @@ def _notify_cursor(
     return None if row is None else int(row["last_event_id"])
 
 
+def startup_park_notice(task_id: str, *, board: Optional[str] = None, local_profile: Optional[str] = None,
+                        lang: Optional[str] = None) -> str:
+    """The one park notice's body, shared by the gateway and TUI so they cannot drift.
+
+    The managed worker's startup death lands in its assignee profile's ``logs/managed-worker.log``, not the
+    card's own log. Chat and wake text leave the host path and the profile unnamed; ``local_profile`` (the failed run's
+    recorded owner, never the card's current assignee) is passed only by the local TUI, which names it. The unblock
+    is board-qualified (``--board`` precedes the subcommand) so it works from any current board, and shell-quoted.
+    """
+    import shlex
+    from agent.i18n import t
+    from gateway.session_managed_worker_log import LOG_NAME
+    from hermes_constants import PROFILE_ID_RE
+    home = f"{local_profile} home" if local_profile and PROFILE_ID_RE.match(local_profile) else "profile home"
+    unblock = f"hermes kanban{f' --board {shlex.quote(board)}' if board else ''} unblock {shlex.quote(task_id)}"
+    return t("gateway.kanban.ping.startup_park_detail", lang, log=f"<{home}>/logs/{LOG_NAME}", unblock=unblock)
+
+
 def unseen_events_for_sub(
     conn: sqlite3.Connection,
     *,
@@ -368,8 +386,10 @@ def unseen_events_for_sub(
     if kind_list:
         params.extend(kind_list)
     rows = conn.execute(q, params).fetchall()
-    out = [_kb.Event.from_row(r) for r in rows]
     max_id = max([cursor, *(int(r["id"]) for r in rows)])
+    # The first managed startup retry is silent for every consumer (the park is the one notice); a claim that
+    # returns other events still moves the cursor past it.
+    out = [e for e in map(_kb.Event.from_row, rows) if not (e.kind == "crashed" and (e.payload or {}).get("startup_failure"))]
     return max_id, out
 
 
@@ -399,6 +419,8 @@ def claim_unseen_events_for_sub(
             conn, task_id=task_id, platform=platform, chat_id=chat_id,
             thread_id=thread_id, kinds=kinds,
         )
+        # A claim that surfaces nothing leaves the cursor alone: advancing it past filtered-only rows would
+        # make an earlier in-flight claim's rewind CAS fail and lose that send's retry.
         if not events:
             return old_cursor, old_cursor, []
         _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), new_cursor, old_cursor)
