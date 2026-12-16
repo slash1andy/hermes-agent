@@ -5,54 +5,58 @@ import os
 from pathlib import Path
 import sys
 
-if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT") or any(k.startswith("HERMES_KANBAN_") for k in os.environ):
-    raise PermissionError("refusing delegated authority or Kanban overrides")
-
-root = Path(sys.argv[1])
-update_root = Path(sys.argv[2])
-home = root / "home"
-hermes_home = home / ".hermes"
-checkout = hermes_home / "hermes-agent"
-runner_temp = os.environ.get("RUNNER_TEMP")
-runner_root = runner_temp and update_root == Path(runner_temp).resolve(strict=True) / "hdu"
-if (not root.is_absolute() or not update_root.is_absolute() or root != update_root / "sb"
-        or not (update_root.name.startswith("hdu-e2e") or runner_root)
-        or root.resolve(strict=True) != root or update_root.resolve(strict=True) != update_root
-        or home.resolve(strict=True) != home or hermes_home.resolve(strict=True) != hermes_home
-        or checkout.resolve(strict=True) != checkout
-        or Path(os.environ["HOME"]) != home or Path(os.environ["HERMES_HOME"]) != hermes_home
-        or Path.cwd().resolve(strict=True) != checkout):
-    raise RuntimeError("refusing a non-isolated install")
-
 RESULT_STREAM = sys.stdout
-from hermes_cli import kanban_db as kb
 
-# Resolve the actual board, including persisted board selection and symlink escapes,
-# before init_db, connect, persistence, or notifier work.
-expected_db = hermes_home / "kanban.db"
-if (kb.kanban_db_path().resolve() != expected_db or kb.kanban_db_path(kb.DEFAULT_BOARD).resolve() != expected_db
-        or expected_db.resolve() != expected_db
-        or (home / "state.db").resolve() != home / "state.db"):
-    raise RuntimeError("resolved database escapes the isolated default board")
+def validate_launcher(root_arg, update_root_arg):
+    if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT") or any(k.startswith("HERMES_KANBAN_") for k in os.environ):
+        raise PermissionError("refusing delegated authority or Kanban overrides")
 
-from pytest import MonkeyPatch
-from gateway import kanban_watchers_notifier
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as notify
-from persistence_assembly import open_persistence, profile_scope
-from tests.gateway.test_kanban_notifier import RecordingAdapter, _make_runner, _run_one_notifier_tick
-from tests.hermes_cli.test_kanban_managed_worker_loss import _Board
-from tests.hermes_cli.test_kanban_startup_retry import _attempt, _signals, _status
-
-
-def notifier_tick(patch, adapter):
-    with patch.context() as notifier_patch:
-        # The real collector and delivery run, but only on the validated fixture board.
-        notifier_patch.setattr(kanban_watchers_notifier, "_list_boards", lambda _: [{"slug": kb.DEFAULT_BOARD}])
-        asyncio.run(_run_one_notifier_tick(notifier_patch, _make_runner(adapter)))
+    root = Path(root_arg)
+    update_root = Path(update_root_arg)
+    home = root / "home"
+    hermes_home = home / ".hermes"
+    checkout = hermes_home / "hermes-agent"
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    runner_root = runner_temp and update_root == Path(runner_temp).resolve(strict=True) / "hdu"
+    if (not root.is_absolute() or not update_root.is_absolute() or root != update_root / "sb"
+            or not (update_root.name.startswith("hdu-e2e") or runner_root)
+            or root.resolve(strict=True) != root or update_root.resolve(strict=True) != update_root
+            or home.resolve(strict=True) != home or hermes_home.resolve(strict=True) != hermes_home
+            or checkout.resolve(strict=True) != checkout
+            or Path(os.environ["HOME"]) != home or Path(os.environ["HERMES_HOME"]) != hermes_home
+            or Path.cwd().resolve(strict=True) != checkout):
+        raise RuntimeError("refusing a non-isolated install")
+    return home, hermes_home
 
 
 def main():
+    home, hermes_home = validate_launcher(sys.argv[1], sys.argv[2])
+
+    from hermes_cli import kanban_db as kb
+
+    # Resolve the actual board, including persisted board selection and symlink escapes,
+    # before init_db, connect, persistence, or notifier work.
+    expected_db = hermes_home / "kanban.db"
+    if (kb.kanban_db_path().resolve() != expected_db or kb.kanban_db_path(kb.DEFAULT_BOARD).resolve() != expected_db
+            or expected_db.resolve() != expected_db
+            or (home / "state.db").resolve() != home / "state.db"):
+        raise RuntimeError("resolved database escapes the isolated default board")
+
+    from pytest import MonkeyPatch
+    from gateway import kanban_watchers_notifier
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as notify
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.gateway.test_kanban_notifier import RecordingAdapter, _make_runner, _run_one_notifier_tick
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _Board
+    from tests.hermes_cli.test_kanban_startup_retry import _attempt, _signals, _status
+
+    def notifier_tick(patch, adapter):
+        with patch.context() as notifier_patch:
+            # The real collector and delivery run, but only on the validated fixture board.
+            notifier_patch.setattr(kanban_watchers_notifier, "_list_boards", lambda _: [{"slug": kb.DEFAULT_BOARD}])
+            asyncio.run(_run_one_notifier_tick(notifier_patch, _make_runner(adapter)))
+
     action = sys.argv[3]
     if action not in {"seed", "inspect", "tick", "attempt"}:
         raise ValueError("unknown fixture action")
